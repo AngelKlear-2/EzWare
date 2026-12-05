@@ -209,10 +209,12 @@ static const void *kEzBlockKey = &kEzBlockKey;
 @property (nonatomic) BOOL menuOpen;
 @end
 
-static CAShapeLayer *gBoxE, *gBoxT, *gSkel;
+static CAShapeLayer *gBoxE, *gBoxT, *gSkel, *gDots;
 static NSMutableArray<CATextLayer *> *gText;
 static UIWindow *gWin;
+static UITextField *gSec;          // secure field: its content is left out of recordings and screenshots
 static EzRoot *gRoot;
+static BOOL gSetupLandscape;       // orientation the overlay was built in
 static NSInteger gTick = 0;
 
 static CATextLayer *TextLayerAt(NSInteger i) {
@@ -232,9 +234,10 @@ static CATextLayer *TextLayerAt(NSInteger i) {
 static void DrawESP(void) {
     CGFloat fs = gF(@"ez.font");
     CGFloat bw = gF(@"ez.boxW"), sw = gF(@"ez.skelW");
+    CGFloat dr = MAX(2.0, sw * 1.6);     // joint dot radius
     BOOL showBox = gB(@"ez.box"), showSkel = gB(@"ez.skel"), showInfo = gB(@"ez.info");
 
-    UIBezierPath *pE = [UIBezierPath bezierPath], *pT = [UIBezierPath bezierPath], *pS = [UIBezierPath bezierPath];
+    UIBezierPath *pE = [UIBezierPath bezierPath], *pT = [UIBezierPath bezierPath], *pS = [UIBezierPath bezierPath], *pD = [UIBezierPath bezierPath];
     NSInteger textUsed = 0;
     for (int i = 0; i < gEntN; i++) {
         Ent *en = &gEnts[i];
@@ -255,6 +258,14 @@ static void DrawESP(void) {
                 [pS addLineToPoint:en->bones[b]];
             }
         }
+        if (showSkel) {
+            // every joint as a dot
+            for (int b = 0; b < BN_COUNT; b++) {
+                if (!en->bOk[b]) continue;
+                CGPoint q = en->bones[b];
+                [pD appendPath:[UIBezierPath bezierPathWithOvalInRect:CGRectMake(q.x - dr, q.y - dr, dr * 2, dr * 2)]];
+            }
+        }
         if (showInfo) {
             CATextLayer *t = TextLayerAt(textUsed++);
             t.fontSize = fs;
@@ -270,6 +281,16 @@ static void DrawESP(void) {
     gBoxE.path = pE.CGPath;   gBoxE.strokeColor = PalColor(gI(@"ez.enemyColor")).CGColor; gBoxE.lineWidth = bw;
     gBoxT.path = pT.CGPath;   gBoxT.strokeColor = PalColor(gI(@"ez.teamColor")).CGColor;  gBoxT.lineWidth = bw;
     gSkel.path = pS.CGPath;   gSkel.strokeColor = PalColor(gI(@"ez.skelColor")).CGColor;  gSkel.lineWidth = sw;
+    gDots.path = pD.CGPath;   gDots.fillColor = PalColor(gI(@"ez.skelColor")).CGColor;
+    [CATransaction commit];
+}
+
+// used while the screen is rotated away from the setup orientation: nothing drawn until it is back
+static void ClearESP(void) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    gBoxE.path = nil; gBoxT.path = nil; gSkel.path = nil; gDots.path = nil;
+    for (CATextLayer *t in gText) t.hidden = YES;
     [CATransaction commit];
 }
 
@@ -283,6 +304,7 @@ static void DrawESP(void) {
     gBoxE = [CAShapeLayer layer]; gBoxT = [CAShapeLayer layer]; gSkel = [CAShapeLayer layer];
     for (CAShapeLayer *l in @[gBoxE, gBoxT, gSkel]) { l.fillColor = nil; l.lineJoin = kCALineJoinRound; [self.layer addSublayer:l]; }
     gText = [NSMutableArray array];
+    gDots = [CAShapeLayer layer]; gDots.lineWidth = 0; [self.layer addSublayer:gDots];
 
     // trigger: the white bar at the bottom. Tap toggles the menu.
     self.triggerArea = [[UIView alloc] init];
@@ -582,8 +604,13 @@ static void DrawESP(void) {
 + (void)tick:(CADisplayLink *)dl {
     if (!gRoot) return;
     gTick++;
-    if (gTick % 2 == 0) UpdateWorld(gRoot.bounds.size);   // world at 30 Hz, drawing every frame
-    DrawESP();
+    BOOL land = gRoot.bounds.size.width > gRoot.bounds.size.height;
+    if (land != gSetupLandscape) {          // screen rotated: positions would be wrong, so hide the esp
+        ClearESP();
+    } else {
+        if (gTick % 2 == 0) UpdateWorld(gRoot.bounds.size);   // world at 30 Hz, drawing every frame
+        DrawESP();
+    }
     if (gRoot.menuOpen) {
         gRoot.status.text = [NSString stringWithFormat:@"players: %d   visible: %d   hook: %@   pm: %@",
                              gPlayersSeen, gEntN, gHookOK ? @"ok" : @"no", gPM ? @"yes" : @"no"];
@@ -597,7 +624,9 @@ static void DrawESP(void) {
 @implementation EzWindow
 - (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
     UIView *v = [super hitTest:p withEvent:e];
-    return v == self ? nil : v;
+    // only our own controls take touches; empty space and the game's views go straight through
+    if (!v || v == gRoot || ![v isDescendantOfView:gRoot]) return nil;
+    return v;
 }
 @end
 
@@ -609,11 +638,26 @@ static void SetupOverlay(void) {
     }
     gWin.windowLevel = UIWindowLevelStatusBar + 100;
     gWin.backgroundColor = UIColor.clearColor;
-    UIViewController *vc = [[UIViewController alloc] init];
-    gWin.rootViewController = vc;
+
+    // no root view controller on purpose: a VC on this window joins orientation negotiation,
+    // which is what was flipping the game when the phone was tilted
     gRoot = [[EzRoot alloc] initWithFrame:gWin.bounds];
     gRoot.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    vc.view = gRoot;
+
+    // hide the overlay from screen recording / screenshots: a secure text field's content is
+    // masked by the system, so the overlay lives inside its canvas
+    gSec = [[UITextField alloc] initWithFrame:gWin.bounds];
+    gSec.secureTextEntry = YES;
+    gSec.enabled = NO;
+    gSec.backgroundColor = UIColor.clearColor;
+    gSec.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [gWin addSubview:gSec];
+    [gSec layoutIfNeeded];
+    UIView *canvas = gSec.subviews.firstObject ?: gSec;
+    gRoot.frame = canvas.bounds;
+    [canvas addSubview:gRoot];
+
+    gSetupLandscape = gRoot.bounds.size.width > gRoot.bounds.size.height;
     gWin.hidden = NO;
 
     CADisplayLink *dl = [CADisplayLink displayLinkWithTarget:[EzTicker class] selector:@selector(tick:)];
